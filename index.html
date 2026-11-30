@@ -344,7 +344,7 @@ main{padding:14px 16px 90px;max-width:1200px;margin:0 auto}
       <p><b>Copy for ServiceBench / Salesforce:</b> the 📋 button beside each field copies just that value.</p>
     </div></div>
     <div class="sec"><summary>⚠️ Data &amp; privacy note</summary><div class="inner" style="font-size:14px;color:var(--muted)">
-      <p>Customer names, addresses and phone numbers sync through a <b>dedicated, secured Firebase project</b> that only a signed-in account can read or write. A copy stays on each signed-in device so the app works offline — sign out on any device you no longer use.</p>
+      <p>Customer names, addresses and phone numbers sync through a <b>dedicated, secured Firebase project</b> that only a signed-in account can read or write. A copy stays on each signed-in device so the app works offline — sign out (🔒) on any device you no longer use; that removes its copy.</p>
     </div></div>
     <div class="sec"><summary>🆕 Patch notes</summary><div class="inner" id="patchNotes"></div></div>
     <p class="hint" style="text-align:center">Repair Desk · <span id="verLine"></span></p>
@@ -402,11 +402,21 @@ window.RD_FB_CONFIG = {
 </script>
 <script>
 /* ===================== Repair Desk — app logic ===================== */
-const APP_VERSION = 5;   // MUST equal the cache number in sw.js (rd-shell-vN)
+const APP_VERSION = 6;   // MUST equal the cache number in sw.js (rd-shell-vN)
 const LS = { data:'repairdesk_data', theme:'repairdesk_theme', admin:'repairdesk_admin', seen:'repairdesk_lastSeenVer',
              outbox:'repairdesk_outbox', signedIn:'repairdesk_signedIn' };
 
 const PATCH_NOTES = [
+  { v:6, date:'2026-11-30', title:'Safer saving, sign-out & estimates', notes:[
+    'Closing a job with unsaved changes now asks first — tapping outside the window or pressing Back no longer throws your typing away. The phone’s Back button closes the open window instead of leaving the app.',
+    'The 🔒 button asks before signing you out, and won’t sign you out while you’re offline (you’d be locked out until you had signal). Signing out removes the copy of your customers from that device.',
+    'Changing the labour rate, tax % or card fee in Settings no longer changes estimates you already made — they keep their rates (a “Use current rates” button is on the estimate).',
+    '“Paid in full” no longer sticks if the total goes up after the payments were recorded.',
+    'Totals are no longer a cent low now and then (tax and card-fee rounding).',
+    'If this device can’t save (storage full) you’re now told, and a cloud save that was rejected is retried by itself.',
+    'Phone and desktop adding parts, payments, appointments or travel to the same job at the same time now keep both.',
+    'Quote lists every priced part, even one without a name. Map stays where you left it. Search finds a phone number typed as plain digits. Spreadsheet export opens correctly in Excel.'
+  ]},
   { v:5, date:'2026-11-27', title:'Card fee, prepaid & multiple payments', notes:[
     'New “Paying by credit card” tick box on the estimate adds a card fee on top of the whole total (5% — change it in Settings).',
     'New “Customer has already prepaid” tick box: enter the amount and it is taken off the total, so the quote shows the prepaid amount and the balance due.',
@@ -483,6 +493,7 @@ function apptTypeLabel(k){ return (APPT_TYPES.find(t=>t.k===k)||APPT_TYPES[0]).l
 let toastT;
 function toast(msg){ const t=$('#toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove('show'),2200); }
 async function copyText(str,label){
+  if(!String(str||'').trim()){ toast('Nothing to copy'); return; }
   try{ await navigator.clipboard.writeText(str); }
   catch(e){ const ta=document.createElement('textarea'); ta.value=str; document.body.appendChild(ta); ta.select(); try{document.execCommand('copy');}catch(_){} ta.remove(); }
   toast((label||'Copied')+' copied');
@@ -546,27 +557,49 @@ function diffPatch(){
   return p;
 }
 function outboxRead(){ try{ const a=JSON.parse(localStorage.getItem(LS.outbox)||'[]'); return Array.isArray(a)?a:[]; }catch(e){ return []; } }
-function outboxWrite(a){ try{ if(a.length) localStorage.setItem(LS.outbox, JSON.stringify(a)); else localStorage.removeItem(LS.outbox); }catch(e){ console.warn('outbox',e); } }
+/* this device couldn't store something (storage full / blocked): say so instead of failing silently */
+let LOCAL_ERR=false, saveWarnAt=0;
+function localFail(e){
+  console.warn('local save',e);
+  const was=LOCAL_ERR; LOCAL_ERR=true;
+  if(Date.now()-saveWarnAt>60000){ saveWarnAt=Date.now(); setTimeout(()=>toast('⚠ Couldn’t save on this device (storage full?) — make a backup in Settings'),2400); }
+  if(!was) setTimeout(updatePill,0);
+}
+function saveLocal(){
+  try{ localStorage.setItem(LS.data, JSON.stringify(STATE)); if(LOCAL_ERR){ LOCAL_ERR=false; setTimeout(updatePill,0); } return true; }
+  catch(e){ localFail(e); return false; }
+}
+function outboxWrite(a){ try{ if(a.length) localStorage.setItem(LS.outbox, JSON.stringify(a)); else localStorage.removeItem(LS.outbox); return true; }catch(e){ localFail(e); return false; } }
+/* a cloud save the server rejected stays in the outbox and is retried: after 30 s, doubling to 5 min, and when the connection returns */
+const FAILED=new Set(); let retryT=null, retryDelay=30000;
+function scheduleRetry(){ if(retryT) return; retryT=setTimeout(()=>{ retryT=null; retryDelay=Math.min(retryDelay*2,300000); retryFailed(); }, retryDelay); }
+function retryFailed(){
+  if(!FAILED.size || !(window.__cloudReady && window.__fbAuth==='in')) return;
+  const again=outboxRead().filter(x=>FAILED.has(x.seq));
+  FAILED.clear();
+  again.forEach(sendEntry);
+}
 function sendEntry(entry){
   if(!window.__fbWrite) return;
   window.__fbWrite(entry.patch).then(()=>{
     outboxWrite(outboxRead().filter(x=>x.seq!==entry.seq));
-    if(SYNC_ERR){ SYNC_ERR=''; }
+    FAILED.delete(entry.seq);
+    if(!FAILED.size){ SYNC_ERR=''; retryDelay=30000; }
     updatePill();
-  }).catch(e=>{ console.warn('fb write',e); SYNC_ERR=(e&&e.code)||'write failed'; updatePill(); });
+  }).catch(e=>{ console.warn('fb write',e); SYNC_ERR=(e&&e.code)||'write failed'; FAILED.add(entry.seq); scheduleRetry(); updatePill(); });
 }
 let queuedNoted=false;
 function persist(){
   STATE.savedAt=Date.now();
-  try{ localStorage.setItem(LS.data, JSON.stringify(STATE)); }catch(e){ console.warn('save',e); }
+  const savedHere=saveLocal();
   if(!fbMode()) return;
   const patch=diffPatch();
   if(!Object.keys(patch).length) return;
   patch.savedAt=STATE.savedAt;
   const entry={ seq: Date.now()+'-'+Math.random().toString(36).slice(2,7), patch };
-  const box=outboxRead(); box.push(entry); outboxWrite(box);
+  const box=outboxRead(); box.push(entry); const queued=outboxWrite(box);
   if(window.__cloudReady && window.__fbAuth==='in') sendEntry(entry);
-  else if(!queuedNoted && !CONN){ queuedNoted=true; toast('Saved on this phone — it will sync when you’re back online'); }
+  else if(!queuedNoted && !CONN && savedHere && queued){ queuedNoted=true; toast('Saved on this phone — it will sync when you’re back online'); }
   updatePill();
 }
 /* apply one patch path ("jobs/<id>/<field>" | "jobs/<id>" | "settings/<k>") to STATE */
@@ -593,7 +626,7 @@ function replayOutbox(){
   }
   outboxWrite(kept);
   normalize(); SYNCED=snapshotOf(STATE);
-  try{ localStorage.setItem(LS.data, JSON.stringify(STATE)); }catch(e){}
+  saveLocal();
   renderAll();
   kept.forEach(sendEntry);
 }
@@ -622,7 +655,7 @@ function normalize(){
   });
   STATE.settings=Object.assign({...DEFAULT_SETTINGS}, STATE.settings||{});
 }
-function logEvent(j,text){ j.log.unshift({ts:Date.now(),text}); if(j.log.length>200) j.log.length=200; }
+function logEvent(j,text){ j.log.unshift({ts:Date.now(),text}); if(j.log.length>40) j.log.length=40; }
 
 /* ===================== parts / estimate / invoice helpers ===================== */
 /* One parts list per job. Older jobs kept quote lines in j.estParts (no part #/status) and repair parts in j.parts
@@ -642,7 +675,13 @@ function mergedParts(j){
 }
 const lineTotal = p => (+p.qty||0)*(+p.price||0);
 const travelIncluded = j => j.travelOnEstimate!==false;   // older jobs (no flag) include travel
-const r2 = n => Math.round((+n||0)*100)/100;
+const r2 = n => Math.round(+(((+n||0)*100).toPrecision(12)))/100;   // toPrecision: 2.405*100 is 240.49999… in floating point
+/* the rates an estimate is worked out with: the job's own (kept when Settings change later), else Settings */
+function ratesOf(j){
+  const s=STATE.settings, r=(j&&j.rates)||{};
+  const pick=(a,b)=> (a===''||a==null||isNaN(+a)) ? (+b||0) : +a;
+  return { labour:pick(r.labour,s.labourRate), tax:pick(r.tax,s.taxRate), card:pick(r.card,s.cardFeePct) };
+}
 /* payments: a list of {amount,date,method,note,prepaid}. Older jobs kept one paidAmount/paidDate/paidMethod — it is
    shown as a single payment here and folded into j.payments the next time the job is saved. */
 function paymentsOf(j){
@@ -653,23 +692,25 @@ function paymentsOf(j){
 }
 const sumPay = arr => r2(arr.reduce((s,p)=>s+(+p.amount||0),0));
 function estimateOf(j){
-  const hours=+j.estLabourHours||0;
-  const labour=r2(hours*(+STATE.settings.labourRate||0));
+  const hours=+j.estLabourHours||0, rt=ratesOf(j);
+  const labour=r2(hours*rt.labour);
   const parts=r2(mergedParts(j).reduce((s,p)=>s+lineTotal(p),0));
   const wall=r2(j.wallMount);
   const travel=travelIncluded(j) ? r2(travelTotalFor(j)) : 0;
-  const sub=r2(labour+parts+wall+travel), tax=r2(sub*(+STATE.settings.taxRate||0)/100);
-  const cardPct = j.cardFee ? (+STATE.settings.cardFeePct||0) : 0;
+  const sub=r2(labour+parts+wall+travel), tax=r2(sub*rt.tax/100);
+  const cardPct = j.cardFee ? rt.card : 0;
   const fee=r2((sub+tax)*cardPct/100);           // the card fee goes on top of the whole total (after tax)
   const total=r2(sub+tax+fee);
   const pays=paymentsOf(j);
   const prepaid=sumPay(pays.filter(p=>p.prepaid)), paid=sumPay(pays);
-  return {hours,labour,parts,wall,travel,sub,tax,cardPct,fee,total,prepaid,due:r2(total-prepaid),paid,balance:r2(total-paid)};
+  return {hours,rate:rt.labour,taxPct:rt.tax,labour,parts,wall,travel,sub,tax,cardPct,fee,total,prepaid,due:r2(total-prepaid),paid,balance:r2(total-paid)};
 }
-/* paid in full = ticked by hand, or the payments cover the estimate total */
+/* paid in full = the payments cover the estimate total; the hand tick only counts while there is nothing to
+   compare (no payments recorded, or no estimate) — so a total that went up later shows the balance again */
 function payState(j){
   const t=estimateOf(j);
-  const full = !!j.paid || (t.total>0 && t.paid>=t.total-0.005);
+  const covered = t.total>0 && t.paid>=t.total-0.005;
+  const full = covered || (!!j.paid && (t.total<=0 || !paymentsOf(j).length));
   return {full, paid:t.paid, balance:Math.max(0,t.balance), total:t.total};
 }
 function jobEstimateTotal(j){ return estimateOf(j).total; }
@@ -743,8 +784,11 @@ function renderStatusChips(){
 }
 function matchJob(j,q){
   if(!q) return true;
-  return [j.customer,j.address,j.jobId,j.serviceOrder,j.caseNo,j.model,j.serial,j.phone,j.issue,j.invoiceNo]
-    .some(v=>String(v||'').toLowerCase().includes(q));
+  if([j.customer,j.address,j.jobId,j.serviceOrder,j.caseNo,j.model,j.serial,j.phone,j.issue,j.invoiceNo]
+    .some(v=>String(v||'').toLowerCase().includes(q))) return true;
+  // a phone number typed as plain digits (4165550100) matches (416) 555-0100
+  const qd=q.replace(/\D/g,'');
+  return qd.length>=3 && !/[a-z]/i.test(q) && String(j.phone||'').replace(/\D/g,'').includes(qd);
 }
 function renderJobs(){
   renderStats(); renderStatusChips();
@@ -754,7 +798,11 @@ function renderJobs(){
   const order={new:0,scheduled:1,parts_arrived:2,parts_to_order:3,est_approved:4,to_estimate:5,evaluated:6,parts_ordered:7,completed:9};
   arr.sort((a,b)=>((order[a.status]??5)-(order[b.status]??5))||((b.updatedAt||0)-(a.updatedAt||0)));
   const el=$('#jobList');
-  if(!arr.length){ el.innerHTML=`<div class="empty" style="grid-column:1/-1"><div class="big">🗂️</div><p>No jobs yet. Tap <b>＋ New job</b> or <b>Paste text/email</b> to start.</p></div>`; return; }
+  if(!arr.length){
+    el.innerHTML = ((q||activeStatus!=='all') && jobsArr().length)
+      ? `<div class="empty" style="grid-column:1/-1"><div class="big">🔍</div><p>No jobs match${q?` “${esc($('#jobSearch').value.trim())}”`:''}${activeStatus!=='all'?` in ${esc(statusMeta(activeStatus).label)}`:''}.</p></div>`
+      : `<div class="empty" style="grid-column:1/-1"><div class="big">🗂️</div><p>No jobs yet. Tap <b>＋ New job</b> or <b>Paste text/email</b> to start.</p></div>`;
+    return; }
   el.innerHTML=arr.map(j=>{
     const sm=statusMeta(j.status);
     const nextAppt=upcomingApptOf(j);
@@ -763,7 +811,7 @@ function renderJobs(){
     return `<div class="jcard s-${j.status}" data-open="${j.id}">
       <div class="row" style="margin-top:0"><h3>${esc(j.customer||'(no name)')}${j.phone?`<a class="tel" href="tel:${esc(String(j.phone).replace(/[^\d+]/g,''))}" data-stop>📞 ${esc(j.phone)}</a>`:''}</h3><span class="sbadge s-${j.status}">${esc(sm.short)}</span></div>
       <div class="sub">${esc(j.model||'Sony TV')}${j.serial?(' · '+esc(j.serial)):''}</div>
-      <div class="sub">${esc(j.issue||'').slice(0,90)}${(j.issue||'').length>90?'…':''}</div>
+      <div class="sub">${esc((j.issue||'').slice(0,90))}${(j.issue||'').length>90?'…':''}</div>
       ${ids?`<div class="ids">${esc(ids)}</div>`:''}
       <div class="mini">
         ${j.address?`<span>📍 ${esc(j.address.slice(0,40))} <a class="navlink" href="${esc(gmapsDir(j.address))}" target="_blank" rel="noopener" data-stop title="Directions in Google Maps">🧭</a></span>`:''}
@@ -793,7 +841,12 @@ function openJob(id){
   $('#jobBody').innerHTML = jobForm(j);
   wireJobForm(j);
   openOverlay('#jobOverlay');
+  jobBaseline=jobSnap();
 }
+/* unsaved-changes check: the form as read when the editor opened vs now */
+let jobBaseline='';
+function jobSnap(){ try{ return JSON.stringify(readForm(editBase)); }catch(e){ return ''; } }
+function jobDirty(){ return $('#jobOverlay').classList.contains('open') && !!jobBaseline && jobSnap()!==jobBaseline; }
 function fld(label,id,val,opts={}){
   const copy = opts.copy ? `<button type="button" class="copybtn" data-copy="${esc(val||'')}" data-label="${esc(label)}" title="Copy ${esc(label)}">📋</button>` : '';
   const input = opts.type==='textarea'
@@ -858,7 +911,7 @@ function jobForm(j){
     <div id="partList"></div>
     <button type="button" class="btn sm" id="addPart">＋ Add part</button>
     <label class="chk" style="margin-top:12px"><input type="checkbox" id="f_travelOnEst" ${travelIncluded(j)?'checked':''}><span class="chkt">Include travel on the customer estimate</span><span class="hint">(travel lines are in the 🚗 Travel section)</span></label>
-    <label class="chk"><input type="checkbox" id="f_cardFee" ${j.cardFee?'checked':''}><span class="chkt">Paying by credit card (+${esc(+STATE.settings.cardFeePct||0)}% fee)</span><span class="hint">(added on top of the whole total — change the % in Settings)</span></label>
+    <label class="chk"><input type="checkbox" id="f_cardFee" ${j.cardFee?'checked':''}><span class="chkt" id="f_cardFeeLbl">Paying by credit card (+${esc(ratesOf(j).card)}% fee)</span><span class="hint">(added on top of the whole total — change the % in Settings)</span></label>
     <label class="chk"><input type="checkbox" id="f_prepaidOn"><span class="chkt">Customer has already prepaid</span><span class="hint">(taken off the total so the quote shows the balance; also listed under 💵 Payments)</span></label>
     <div id="prepaidBox" class="grid2" hidden>
       <div class="field"><label>Prepaid amount</label><input id="f_ppAmount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00"></div>
@@ -896,15 +949,17 @@ function jobForm(j){
 }
 
 /* editor draft arrays (edited live, committed on save) */
-let draft = null;
+let draft = null, draftBase = null;   // draftBase: the lists as they were when the editor opened (for merging on save)
 function wireJobForm(j){
   draft = {
     appts: JSON.parse(JSON.stringify(j.appts||[])),
     parts: JSON.parse(JSON.stringify(mergedParts(j))),   // repair parts + old quote-only lines, as one list
     travel: JSON.parse(JSON.stringify(j.travel||[])),
     payments: JSON.parse(JSON.stringify(paymentsOf(j))),   // includes an older single paid amount, as one payment
+    rates: j.rates ? JSON.parse(JSON.stringify(j.rates)) : null,
     lat:j.lat, lng:j.lng
   };
+  draftBase = JSON.parse(JSON.stringify({ appts:draft.appts, parts:draft.parts, travel:draft.travel, payments:draft.payments }));
   renderAppts(); renderParts(); renderTravel(); renderPrepaid(); renderPayments(); renderEstTotals(); renderTravelTotal();
 
   $('#addAppt').onclick=()=>{ draft.appts.push({id:uid(),type:'evaluation',date:todayISO(),time:'09:00',duration:60,confirmed:false,notes:''}); renderAppts(); };
@@ -949,7 +1004,8 @@ function wireJobForm(j){
     }
   };
   // copy buttons
-  $$('#jobBody .copybtn').forEach(b=>b.onclick=()=>{ const v=b.closest('.inwrap').querySelector('input,textarea'); copyText((v?v.value:b.dataset.copy)||'', b.dataset.label); });
+  $$('#jobBody .copybtn').forEach(b=>b.onclick=()=>{ const v=b.closest('.inwrap').querySelector('input,textarea'); const auto = v && v.id==='f_invoiceNo' && /^\d{6}-/.test(v.placeholder||'') ? v.placeholder : '';   // the auto number shown greyed-out
+    copyText((v?(v.value||auto):b.dataset.copy)||'', b.dataset.label); });
 }
 function renderAppts(){
   const el=$('#apptList');
@@ -1029,17 +1085,25 @@ function renderEstTotals(){
   const jf=readForm(STATE.jobs[editingId]||editBase||newJob());
   const t=estimateOf(jf);
   $('#estTotals').innerHTML=`
-    <div class="totrow"><span>Labour (${t.hours} hr @ ${money(STATE.settings.labourRate)})</span><span>${money(t.labour)}</span></div>
+    <div class="totrow"><span>Labour (${t.hours} hr @ ${money(t.rate)})</span><span>${money(t.labour)}</span></div>
     <div class="totrow"><span>Parts</span><span>${money(t.parts)}</span></div>
     ${t.wall?`<div class="totrow"><span>Wall mount</span><span>${money(t.wall)}</span></div>`:''}
     ${travelIncluded(jf)?`<div class="totrow"><span>Travel</span><span>${money(t.travel)}</span></div>`:`<div class="totrow hint"><span>Travel (not on this estimate)</span><span>—</span></div>`}
     <div class="totrow"><span>Subtotal</span><span>${money(t.sub)}</span></div>
-    <div class="totrow"><span>Tax (${STATE.settings.taxRate}%)</span><span>${money(t.tax)}</span></div>
+    <div class="totrow"><span>Tax (${t.taxPct}%)</span><span>${money(t.tax)}</span></div>
     ${t.cardPct?`<div class="totrow"><span>Credit card fee (${t.cardPct}%)</span><span>${money(t.fee)}</span></div>`:''}
     <div class="totrow big"><span>Estimate total</span><span>${money(t.total)}</span></div>
     ${t.prepaid?`<div class="totrow"><span>Prepaid</span><span>−${money(t.prepaid)}</span></div>
-    <div class="totrow big due"><span>Balance due</span><span>${money(t.due)}</span></div>`:''}`;
+    <div class="totrow big due"><span>Balance due</span><span>${money(t.due)}</span></div>`:''}
+    ${ownRates()?`<div class="hint" style="margin-top:6px">This estimate keeps the rates it was made with (labour ${esc(money(t.rate))}/hr, tax ${t.taxPct}%, card fee ${ratesOf(jf).card}%). <button type="button" class="btn sm" id="useCurRates">Use current rates</button></div>`:''}`;
+  const ucr=$('#useCurRates'); if(ucr) ucr.onclick=()=>{ draft.rates=null; const c=$('#f_cardFeeLbl'); if(c) c.textContent='Paying by credit card (+'+(+STATE.settings.cardFeePct||0)+'% fee)'; renderEstTotals(); };
   renderPayTotals();
+}
+/* true when the open job carries its own rates and they differ from Settings */
+function ownRates(){
+  const r=draft&&draft.rates; if(!r) return false;
+  const a=ratesOf({rates:r}), b=ratesOf(null);
+  return a.labour!==b.labour || a.tax!==b.tax || a.card!==b.card;
 }
 function renderPrepaid(){
   const p=draft.payments.find(x=>x.prepaid);
@@ -1095,8 +1159,26 @@ function readForm(base){
   j.diagnosis=g('f_diagnosis').trim(); j.repairNotes=g('f_repairNotes').trim(); j.closedDate=g('f_closedDate');
   // parts + old quote lines are now one list: saving folds the legacy estParts into parts
   j.appts=draft.appts; j.parts=draft.parts; j.estParts=[]; j.travel=draft.travel;
+  j.rates=draft.rates||null;
   j.lat=draft.lat; j.lng=draft.lng;
   return j;
+}
+/* a list (appointments / parts / travel / payments) changed here AND on another device while the editor was
+   open: keep both sides, item by item, instead of one device's whole list replacing the other's */
+function mergeList(base,mine,theirs){
+  const ok=a=>Array.isArray(a) && a.every(x=>x&&x.id);
+  if(!ok(base)||!ok(mine)||!ok(theirs)) return mine;
+  const B=new Map(base.map(x=>[x.id,x])), M=new Map(mine.map(x=>[x.id,x])), T=new Map(theirs.map(x=>[x.id,x]));
+  const out=[];
+  for(const m of mine){
+    const b=B.get(m.id), t=T.get(m.id);
+    if(!b){ out.push(m); continue; }                 // added here
+    const iChanged=canon(m)!==canon(b);
+    if(!t){ if(iChanged) out.push(m); continue; }    // removed on the other device (kept only if edited here)
+    out.push(iChanged?m:t);                          // untouched here: take the other device's version
+  }
+  for(const t of theirs) if(!B.has(t.id) && !M.has(t.id)) out.push(t);   // added on the other device
+  return out;
 }
 function saveJobFromForm(){
   const form=readForm(editBase);
@@ -1106,19 +1188,28 @@ function saveJobFromForm(){
     // 3-way merge: only fields changed in this editor overwrite the current job, so a change that arrived from
     // another device while the editor was open (e.g. a status or appointment) isn't silently reverted.
     j=JSON.parse(JSON.stringify(existing));
-    for(const k of Object.keys(form)) if(canon(form[k])!==canon(editBase[k])) j[k]=form[k];
+    const legacy={ parts:(editBase.estParts||[]).length||(existing.estParts||[]).length,
+                   payments:!(editBase.payments||[]).length && editBase.paidAmount!=='' && editBase.paidAmount!=null };
+    for(const k of Object.keys(form)){
+      if(canon(form[k])===canon(editBase[k])) continue;
+      const both = ['appts','parts','travel','payments'].includes(k) && !legacy[k] && draftBase && canon(existing[k])!==canon(editBase[k]);
+      j[k] = both ? mergeList(draftBase[k]||[], form[k]||[], existing[k]||[]) : form[k];
+    }
     j.id=editingId;
   } else j=form;   // new job — or one deleted on another device meanwhile: save the whole form back
   // auto-advance New -> Scheduled when a confirmed appointment exists
   if(j.status==='new' && (j.appts||[]).some(a=>a.confirmed)) j.status='scheduled';
   if(!j.invoiceNo){ if(editingIsNew && !j.createdAt) j.createdAt=Date.now(); const inv=genInvoice(j); if(inv) j.invoiceNo=inv; }
+  // "Paid in full" can't stay ticked when the recorded payments no longer cover the total
+  let unpaidNote='';
+  if(j.paid && paymentsOf(j).length){ const t=estimateOf(j); if(t.total>0 && t.balance>0.005){ j.paid=false; unpaidNote=' — '+money(t.balance)+' still owing, so “Paid in full” was unticked'; } }
   j.updatedAt=Date.now();
   if(!Array.isArray(j.log)) j.log=[];
   if(editingIsNew){ j.createdAt=Date.now(); logEvent(j,'Job created'); }
   else logEvent(j, existing ? 'Job updated' : 'Job saved again after it was deleted on another device');
   STATE.jobs[j.id]=j;
   persist(); closeOverlay('#jobOverlay'); renderAll();
-  toast(editingIsNew?'Job created':'Job saved');
+  toast((editingIsNew?'Job created':'Job saved')+unpaidNote);
 }
 
 /* ===================== quote / expense text ===================== */
@@ -1137,13 +1228,13 @@ function buildQuoteText(j){
   L.push('');
   if(j.issue){ L.push('Reported issue:'); L.push('  '+j.issue); L.push(''); }
   if(t.labour) L.push('Labour: '+money(t.labour));
-  const priced=mergedParts(j).filter(p=>(+p.price||0) && (p.pn||p.desc));
-  if(priced.length){ L.push('Parts:'); priced.forEach(p=>L.push('  - '+(p.desc||'part')+(p.pn?' ('+p.pn+')':'')+'  x'+(p.qty||1)+' @ '+money(p.price)+' = '+money(lineTotal(p)))); }
+  const priced=mergedParts(j).filter(p=>(+p.price||0));
+  if(priced.length){ L.push('Parts:'); priced.forEach(p=>L.push('  - '+(p.desc||'Part')+(p.pn?' ('+p.pn+')':'')+'  x'+(p.qty||1)+' @ '+money(p.price)+' = '+money(lineTotal(p)))); }
   if(t.wall) L.push('Wall mount: '+money(t.wall));
   if(t.travel) L.push('Travel: '+money(t.travel));
   L.push('');
   L.push('Subtotal: '+money(t.sub));
-  L.push('Tax ('+STATE.settings.taxRate+'%): '+money(t.tax));
+  L.push('Tax ('+t.taxPct+'%): '+money(t.tax));
   if(t.cardPct) L.push('Credit card fee ('+t.cardPct+'%): '+money(t.fee));
   L.push('TOTAL: '+money(t.total));
   if(t.prepaid){ L.push('Prepaid: -'+money(t.prepaid)); L.push('BALANCE DUE: '+money(t.due)); }
@@ -1243,7 +1334,7 @@ async function geocodeMissing(){
     }catch(e){ console.warn('geo',e); }
     await new Promise(r=>setTimeout(r,1100)); // respect Nominatim ~1 req/sec
   }
-  refreshMapMarkers(); renderJobs(); toast('Done placing pins');
+  refreshMapMarkers(true); renderJobs(); toast('Done placing pins');
 }
 
 /* ===================== MAP ===================== */
@@ -1258,7 +1349,8 @@ function initMap(){
 function pinIcon(status){
   return L.divIcon({className:'',html:`<div class="pin" style="background:${STATUS_HEX[status]||'#888'}"></div>`,iconSize:[20,20],iconAnchor:[10,18],popupAnchor:[0,-16]});
 }
-function refreshMapMarkers(){
+let mapFitted=false;
+function refreshMapMarkers(fit){   // fit===true: zoom to the pins (first show, search, after placing pins) — never on a sync or a pin drag
   if(!mapInited||!map) return;
   Object.values(markers).forEach(m=>map.removeLayer(m)); markers={};
   const q=$('#mapSearch').value.trim().toLowerCase();
@@ -1273,7 +1365,7 @@ function refreshMapMarkers(){
     m.on('dragend',ev=>{ const p=ev.target.getLatLng(), cur=STATE.jobs[j.id]; if(!cur) return; cur.lat=p.lat; cur.lng=p.lng; persist(); toast('Pin moved'); });
     markers[j.id]=m; pts.push([j.lat,j.lng]);
   });
-  if(pts.length){ try{ map.fitBounds(pts,{padding:[40,40],maxZoom:13}); }catch(e){} }
+  if(pts.length && (fit===true || !mapFitted)){ try{ map.fitBounds(pts,{padding:[40,40],maxZoom:13}); mapFitted=true; }catch(e){} }
 }
 
 /* ===================== SCHEDULE ===================== */
@@ -1419,7 +1511,9 @@ function exportCSV(){
       travelIncluded(j)?'Yes':'No', e.fee?e.fee.toFixed(2):'', e.prepaid?e.prepaid.toFixed(2):'', e.paid.toFixed(2), e.balance.toFixed(2), ps.full?'Yes':'No',
       paymentsOf(j).map(p=>[p.date,p.method,(+p.amount||0).toFixed(2),p.prepaid?'prepaid':p.note].filter(Boolean).join(' ')).join('; ')];
   });
-  const csv=[cols,...rows].map(r=>r.map(c=>`"${String(c??'').replace(/"/g,'""')}"`).join(',')).join('\r\n');
+  // BOM so Excel reads accents; a leading ' stops Excel running a cell that starts with = + - @ as a formula
+  const cell=c=>{ let v=String(c??''); if(/^[=+\-@\t\r]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v)) v="'"+v; return '"'+v.replace(/"/g,'""')+'"'; };
+  const csv='\ufeff'+[cols,...rows].map(r=>r.map(cell).join(',')).join('\r\n');
   const blob=new Blob([csv],{type:'text/csv'}); const url=URL.createObjectURL(blob); const a=document.createElement('a');
   a.href=url; a.download='repair-desk-jobs.csv'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
   toast('CSV exported');
@@ -1499,6 +1593,7 @@ function updatePill(){
     else if(n) txt='Syncing…'+waiting;
     else { cls='on'; txt='Live · synced'; }
   }
+  if(LOCAL_ERR && !(fbMode() && window.__fbAuth==='out')){ cls='off'; txt='Not saved on this device'+waiting; dot='var(--bad)'; }
   p.className='pill '+cls;
   p.innerHTML=`<span class="dot"${dot?` style="background:${dot}"`:''}></span>${esc(txt)}`;
   p.title = SYNC_ERR ? ('Sync error: '+SYNC_ERR) : (window.__fbUserEmail ? 'Signed in as '+window.__fbUserEmail : '');
@@ -1535,9 +1630,16 @@ function fillSettings(){
 function saveSettings(){
   const s=STATE.settings;
   s.tech=$('#set_tech').value.trim(); s.currency=$('#set_cur').value.trim()||'$';
-  s.labourRate=+$('#set_labour').value||0; s.mileageRate=+$('#set_mileage').value||0; s.taxRate=+$('#set_tax').value||0;
-  s.cardFeePct=+$('#set_cardfee').value||0;
-  settingsDirty=false; persist(); toast('Settings saved');
+  const old=ratesOf(null);
+  const nl=+$('#set_labour').value||0, nt=+$('#set_tax').value||0, nc=+$('#set_cardfee').value||0;
+  // rates changed: estimates that already exist keep the rates they were made with
+  let kept=0;
+  if(nl!==old.labour || nt!==old.tax || nc!==old.card)
+    jobsArr().forEach(j=>{ if(!j.rates && estimateOf(j).sub>0){ j.rates={...old}; kept++; } });
+  s.labourRate=nl; s.mileageRate=+$('#set_mileage').value||0; s.taxRate=nt;
+  s.cardFeePct=nc;
+  settingsDirty=false; persist(); if(kept) renderAll();
+  toast('Settings saved'+(kept?` — ${kept} existing estimate${kept>1?'s keep their':' keeps its'} old rates`:''));
 }
 async function savePw(){
   const a=$('#set_pw1').value, b=$('#set_pw2').value;
@@ -1563,8 +1665,34 @@ function checkWhatsNew(freshInstall){
 }
 
 /* ===================== OVERLAY + TABS + WIRING ===================== */
-function openOverlay(sel){ $(sel).classList.add('open'); }
-function closeOverlay(sel){ $(sel).classList.remove('open'); if(sel==='#intakeOverlay') clearShare(); }   // closing the intake discards a pending share
+/* Each open window adds a history entry, so the phone's Back button closes the window instead of leaving the app. */
+let ovDepth=0, ovSkipPop=0;
+function openOverlay(sel){
+  const o=$(sel); if(o.classList.contains('open')) return;
+  o.classList.add('open');
+  try{ history.pushState({rdOv:sel},''); ovDepth++; }catch(e){}
+}
+function closeOverlay(sel,fromPop){
+  const o=$(sel), was=o.classList.contains('open');
+  o.classList.remove('open');
+  if(sel==='#jobOverlay') jobBaseline='';
+  if(sel==='#intakeOverlay') clearShare();   // closing the intake discards a pending share
+  if(was && !fromPop && ovDepth>0){ ovDepth--; ovSkipPop++; try{ history.back(); }catch(e){ ovSkipPop--; } }
+}
+const DISCARD_Q='Discard the changes you haven’t saved?';
+/* closing by ✕ / Cancel / tapping outside: ask first when the job has unsaved changes */
+function requestClose(sel){
+  if(sel==='#jobOverlay' && jobDirty() && !confirm(DISCARD_Q)) return false;
+  closeOverlay(sel); return true;
+}
+window.addEventListener('popstate',()=>{
+  if(ovSkipPop>0){ ovSkipPop--; return; }
+  const open=$$('.overlay.open'); if(!open.length) return;
+  const sel='#'+open[open.length-1].id;
+  ovDepth=Math.max(0,ovDepth-1);
+  if(sel==='#jobOverlay' && jobDirty() && !confirm(DISCARD_Q)){ try{ history.pushState({rdOv:sel},''); ovDepth++; }catch(e){} return; }
+  closeOverlay(sel,true);
+});
 function switchTab(tab){
   $$('#tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
   $$('.panel').forEach(p=>p.classList.toggle('active',p.id==='tab-'+tab));
@@ -1590,9 +1718,19 @@ function boot(){
   $('#themeBtn').onclick=toggleTheme;
   $('#lockBtn').onclick=()=>{
     if(fbMode()){
+      if(window.__fbAuth==='in' && window.__fbSignOut){
+        // signing in again needs a connection, so signing out offline would lock the technician out mid-job
+        if(!CONN || navigator.onLine===false){ toast('Offline — sign out when you have signal (you couldn’t sign back in now)'); return; }
+        if(jobDirty() && !confirm(DISCARD_Q)) return;
+        const n=outboxRead().length;
+        if(!confirm(n ? `Sign out? ${n} change${n>1?'s have':' has'}n’t synced yet — ${n>1?'they stay':'it stays'} on this device and upload${n>1?'':'s'} when you sign in again.`
+                      : 'Sign out on this device? The copy of your jobs on this device is removed — everything stays in the cloud.')) return;
+        try{sessionStorage.removeItem(LS.admin);}catch(e){}
+        signOutWipe=true; window.__fbSignOut(); lockApp();
+        return;
+      }
       try{sessionStorage.removeItem(LS.admin);}catch(e){}
-      if(window.__fbAuth==='in' && window.__fbSignOut){ window.__fbSignOut(); lockApp(); }
-      else if(window.__fbAuth===undefined) showStarting();   // offline copy: can't sign out without the sign-in service
+      if(window.__fbAuth===undefined) showStarting();   // offline copy: can't sign out without the sign-in service
       else lockApp();
       return;
     }
@@ -1611,7 +1749,7 @@ function boot(){
   $('#deleteJob').onclick=()=>{ if(!editingId||!STATE.jobs[editingId]) { closeOverlay('#jobOverlay'); return; }
     if(!confirm('Delete this job permanently?')) return; delete STATE.jobs[editingId]; persist(); closeOverlay('#jobOverlay'); renderJobs(); renderAgenda(); refreshMapMarkers(); toast('Job deleted'); };
   // map
-  $('#mapSearch').oninput=refreshMapMarkers;
+  $('#mapSearch').oninput=()=>refreshMapMarkers(true);
   $('#geocodeAll').onclick=geocodeMissing;
   // schedule chips
   $$('[data-sched]').forEach(b=>b.onclick=()=>{ activeSched=b.dataset.sched; $$('[data-sched]').forEach(x=>x.classList.toggle('active',x===b)); renderAgenda(); });
@@ -1629,11 +1767,16 @@ function boot(){
   $('#lockRetry').onclick=()=>location.reload();
   $('#lockOffline').onclick=()=>{ unlockOK(); toast('Offline — changes are saved on this phone and sync when you’re back online'); };
   // overlays: close buttons + click-outside
-  $$('[data-close]').forEach(b=>b.onclick=()=>closeOverlay('#'+b.closest('.overlay').id));
-  $$('.overlay').forEach(o=>o.onclick=e=>{ if(e.target===o) closeOverlay('#'+o.id); });
+  $$('[data-close]').forEach(b=>b.onclick=()=>requestClose('#'+b.closest('.overlay').id));
+  // outside tap closes only when the press also started outside (a text selection dragged past the edge doesn't count)
+  let ovDown=null;
+  $$('.overlay').forEach(o=>{ o.addEventListener('pointerdown',e=>{ ovDown=e.target; });
+    o.onclick=e=>{ if(e.target===o && ovDown===o) requestClose('#'+o.id); }; });
   // settings typed but not saved yet: don't let a cloud update overwrite the boxes
   $('#tab-settings').addEventListener('input', ()=>{ settingsDirty=true; });
 
+  sharedLaunch=new URLSearchParams(location.search).has('shared');
+  if(sharedLaunch){ try{ history.replaceState(null,'',location.pathname); }catch(e){} }
   maybeLock();
   checkWhatsNew(fresh);
 
@@ -1650,10 +1793,9 @@ function boot(){
    The text stays in the cache until the job is created or the intake is closed, so a reload / Retry /
    the app being killed in the background doesn't lose it. Checked on every launch; dropped after 24 h. */
 const SHARE_CACHE='rd-share';
-let pendingShareKey=null;
+let pendingShareKey=null, sharedLaunch=false;
 async function consumeShared(){
-  const viaShare=new URLSearchParams(location.search).has('shared');
-  if(viaShare){ try{ history.replaceState(null,'',location.pathname); }catch(e){} }
+  const viaShare=sharedLaunch;
   let text='';
   try{
     if('caches' in window && await caches.has(SHARE_CACHE)){
@@ -1696,7 +1838,7 @@ window.__applyRemote = val => whenBooted(()=>{
   STATE.jobs = val.jobs||{}; STATE.settings = Object.assign({...DEFAULT_SETTINGS}, val.settings||{});
   STATE.savedAt = val.savedAt||STATE.savedAt;
   normalize(); SYNCED=snapshotOf(STATE);
-  try{ localStorage.setItem(LS.data, JSON.stringify(STATE)); }catch(e){}
+  saveLocal();
   renderAll();
   if(!settingsDirty && !$('#tab-settings').contains(document.activeElement)) fillSettings();
 });
@@ -1712,12 +1854,24 @@ window.__onSignedIn = user => {
   try{ localStorage.setItem(LS.signedIn,'1'); }catch(e){}
   whenBooted(()=>{ fbLockState(); updatePill(); });
 };
+/* Signed out with the 🔒 button: remove the customers' details from this device. Nothing is sent to the cloud —
+   SYNCED is reset with STATE so no "delete" patches are produced. Skipped while unsynced changes are waiting. */
+let signOutWipe=false;
+function wipeLocalCopy(){
+  if(outboxRead().length) return;
+  try{ localStorage.removeItem(LS.data); }catch(e){}
+  STATE={ jobs:{}, settings:{...DEFAULT_SETTINGS} };
+  SYNCED=snapshotOf(STATE); FAILED.clear(); SYNC_ERR='';
+  $$('.overlay.open').forEach(o=>closeOverlay('#'+o.id));
+  renderAll(); fillSettings();
+}
 window.__onSignedOut = () => {
   window.__fbAuth='out'; window.__cloudReady=false; window.__fbUserEmail='';
   try{ localStorage.removeItem(LS.signedIn); }catch(e){}
-  whenBooted(()=>{ lockApp(); updatePill(); });
+  const wipe=signOutWipe; signOutWipe=false;
+  whenBooted(()=>{ if(wipe) wipeLocalCopy(); lockApp(); updatePill(); });
 };
-window.__setConn = c => { CONN=!!c; whenBooted(updatePill); };
+window.__setConn = c => { CONN=!!c; whenBooted(()=>{ updatePill(); if(CONN) retryFailed(); }); };
 window.__onCloudError = msg => { SYNC_ERR=msg||'Sync error'; whenBooted(updatePill); };
 window.__onFbInitFailed = () => whenBooted(()=>{ SLOW=true; updatePill(); showStartFail(); });
 
