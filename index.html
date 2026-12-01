@@ -346,8 +346,8 @@ main{padding:14px 16px 90px;max-width:1200px;margin:0 auto}
     <div class="sec"><summary>⚠️ Data &amp; privacy note</summary><div class="inner" style="font-size:14px;color:var(--muted)">
       <p>Customer names, addresses and phone numbers sync through a <b>dedicated, secured Firebase project</b> that only a signed-in account can read or write. A copy stays on each signed-in device so the app works offline — sign out (🔒) on any device you no longer use; that removes its copy.</p>
     </div></div>
-    <div class="sec"><summary>🆕 Patch notes</summary><div class="inner" id="patchNotes"></div></div>
-    <p class="hint" style="text-align:center">Repair Desk · <span id="verLine"></span></p>
+    <div class="sec"><summary>🆕 Patch notes · <span id="pnVer"></span></summary><div class="inner" id="patchNotes"></div></div>
+    <p class="hint" style="text-align:center" id="verLine"></p>
   </section>
 </main>
 
@@ -402,12 +402,20 @@ window.RD_FB_CONFIG = {
 </script>
 <script>
 /* ===================== Repair Desk — app logic ===================== */
-const APP_VERSION = 6;   // MUST equal the cache number in sw.js (rd-shell-vN)
+/* VERSIONING
+   APP_VERSION = BUILD number: +1 on every push, MUST equal the cache number in sw.js (rd-shell-vN).
+   Display version (major.minor) = PATCH_NOTES[0].ver — what people see.
+     New feature → new top entry with the next minor (1.5 → 1.6). New era / big overhaul → next major (2.0).
+     Small fix → add a bullet to the top entry and set its v to the new build (no new display version).
+   PATCH_NOTES: newest first, ONE entry per display version, v = last build in that version; top v === APP_VERSION.
+   What's New only pops up when the display version changes. */
+const APP_VERSION = 7;
 const LS = { data:'repairdesk_data', theme:'repairdesk_theme', admin:'repairdesk_admin', seen:'repairdesk_lastSeenVer',
              outbox:'repairdesk_outbox', signedIn:'repairdesk_signedIn' };
 
 const PATCH_NOTES = [
-  { v:6, date:'2026-11-30', title:'Safer saving, sign-out & estimates', notes:[
+  { v:7, ver:'1.5', date:'2026-12-01', title:'Safer saving, sign-out & estimates', notes:[
+    'New version numbers: Repair Desk now shows a version like 1.5 (bigger features) and a build number (small fixes). The history below is regrouped the same way.',
     'Closing a job with unsaved changes now asks first — tapping outside the window or pressing Back no longer throws your typing away. The phone’s Back button closes the open window instead of leaving the app.',
     'The 🔒 button asks before signing you out, and won’t sign you out while you’re offline (you’d be locked out until you had signal). Signing out removes the copy of your customers from that device.',
     'Changing the labour rate, tax % or card fee in Settings no longer changes estimates you already made — they keep their rates (a “Use current rates” button is on the estimate).',
@@ -417,14 +425,14 @@ const PATCH_NOTES = [
     'Phone and desktop adding parts, payments, appointments or travel to the same job at the same time now keep both.',
     'Quote lists every priced part, even one without a name. Map stays where you left it. Search finds a phone number typed as plain digits. Spreadsheet export opens correctly in Excel.'
   ]},
-  { v:5, date:'2026-11-27', title:'Card fee, prepaid & multiple payments', notes:[
+  { v:5, ver:'1.4', date:'2026-11-27', title:'Card fee, prepaid & multiple payments', notes:[
     'New “Paying by credit card” tick box on the estimate adds a card fee on top of the whole total (5% — change it in Settings).',
     'New “Customer has already prepaid” tick box: enter the amount and it is taken off the total, so the quote shows the prepaid amount and the balance due.',
     'Payments are now a list — record the evaluation fee, the final repair charge and anything in between. Each job shows total paid and the balance owing.',
     '“Paid in full” tick box: ticking it with money still owing adds the balance as today’s payment.',
     'The quote now shows one Labour amount instead of hours × rate.'
   ]},
-  { v:4, date:'2026-11-22', title:'Estimates, payments & Google Maps', notes:[
+  { v:4, ver:'1.3', date:'2026-11-22', title:'Estimates, payments & Google Maps', notes:[
     'New statuses after Evaluated: To be estimated → Estimate approved → Parts to be ordered.',
     'Parts now live inside the estimate (one list with part #, price, status and tracking). Parts can be “To order”, “Ordered” or “Arrived” — ordering a part moves the job to Parts ordered, and once every part has arrived it moves to Parts arrived.',
     'Automatic invoice # (yymmdd-phone) on every job, with a copy button.',
@@ -435,7 +443,7 @@ const PATCH_NOTES = [
     'On a phone the part # gets a full-width row so it’s never cut off.',
     '🧭 Directions buttons open Google Maps (the app, on your phone) from the job list, job, schedule and map pins.'
   ]},
-  { v:3, date:'2026-11-21', title:'Works with no signal', notes:[
+  { v:3, ver:'1.2', date:'2026-11-21', title:'Works with no signal', notes:[
     'No signal? Keep working — changes are saved on this phone and sync by themselves when you’re back online (the pill at the top shows how many are waiting).',
     'Two devices can now edit at the same time: only the fields you actually changed are sent, so the phone and the desktop no longer overwrite each other.',
     'Opens straight to your jobs when you’re already signed in — no sign-in screen flash.',
@@ -443,13 +451,13 @@ const PATCH_NOTES = [
     'Better text parsing: keeps the warranty, understands “Name - …” and “Cust:”, keeps a second phone number in the notes, and no longer mistakes part of a long serial for a phone number.',
     'Faster start on a weak signal, and no longer clears the offline copies of your other apps.'
   ]},
-  { v:2, date:'2026-11-21', title:'Share texts straight in', notes:[
+  { v:2, ver:'1.1', date:'2026-11-21', title:'Share texts straight in', notes:[
     'Install Repair Desk on your phone (Chrome ⋮ → Install app), then long-press a text in Messages → Share → Repair Desk to start a new job with the details filled in.',
     'Smarter parsing: handles a whole request on one line, and text after the serial number becomes the reported issue.',
     'Waits for your jobs to load from the cloud before you can edit, so a stale copy on one device can’t overwrite the others.',
     'No signal? You can still open your last-synced jobs to look at; saving changes needs a connection.'
   ]},
-  { v:1, date:'2026-11-20', title:'First release', notes:[
+  { v:1, ver:'1.0', date:'2026-11-20', title:'First release', notes:[
     'Job workspace with status pipeline: New → Scheduled → Evaluated → Parts ordered → Parts arrived → Completed.',
     'Paste an SMS/email to auto-create a job.',
     'Map of all jobs, colour-coded by status (parts-arrived = ready).',
@@ -458,6 +466,8 @@ const PATCH_NOTES = [
     'Per-field copy buttons for ServiceBench / Salesforce; CSV + JSON export.'
   ]}
 ];
+const APP_DISPLAY = PATCH_NOTES[0].ver;
+function verOfBuild(b){ for(let i=PATCH_NOTES.length-1;i>=0;i--){ if(PATCH_NOTES[i].v>=b) return PATCH_NOTES[i].ver; } return APP_DISPLAY; }
 
 const STATUSES = [
   {k:'new',           label:'New request',  short:'New',        color:'var(--new)'},
@@ -1650,14 +1660,15 @@ async function savePw(){
 }
 
 /* ===================== PATCH NOTES / WHAT'S NEW ===================== */
-function pnEntryHTML(e,cur){ return `<div class="pn-entry ${e.v===cur?'pn-current':''}"><div class="pv">v${e.v} · ${esc(e.date)}</div><h4>${esc(e.title)}</h4><ul>${e.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></div>`; }
-function renderPatchNotes(){ $('#patchNotes').innerHTML=PATCH_NOTES.map(e=>pnEntryHTML(e,APP_VERSION)).join(''); $('#verLine').textContent='v'+APP_VERSION; }
+function pnEntryHTML(e,cur){ return `<div class="pn-entry ${e.v===cur?'pn-current':''}"><div class="pv">${esc(e.ver)} · ${esc(e.date)}</div><h4>${esc(e.title)}</h4><ul>${e.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></div>`; }
+function renderPatchNotes(){ $('#patchNotes').innerHTML=PATCH_NOTES.map(e=>pnEntryHTML(e,APP_VERSION)).join(''); $('#pnVer').textContent=APP_DISPLAY; $('#verLine').innerHTML=`Repair Desk ${APP_DISPLAY} · <span style="opacity:.6">build ${APP_VERSION}</span>`; }
 function checkWhatsNew(freshInstall){
   let seen=null; try{ seen=localStorage.getItem(LS.seen); }catch(e){}
+  const last = seen==null ? null : parseFloat(seen);
   if(freshInstall){ try{ localStorage.setItem(LS.seen,String(APP_VERSION)); }catch(e){} return; }
   let show=[];
-  if(seen==null) show=[PATCH_NOTES[0]];
-  else if(+seen<APP_VERSION) show=PATCH_NOTES.filter(e=>e.v>+seen);
+  if(last==null || isNaN(last)) show=[PATCH_NOTES[0]];
+  else if(last<APP_VERSION){ const lastVer=verOfBuild(last); show=PATCH_NOTES.filter(e=>e.v>last && e.ver!==lastVer); }
   if(!show.length) return;
   $('#whatsnewBody').innerHTML=show.map(e=>pnEntryHTML(e,APP_VERSION)).join('');
   openOverlay('#whatsnewOverlay');
